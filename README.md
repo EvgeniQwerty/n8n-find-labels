@@ -88,7 +88,7 @@ The two runtime workflows share one engine but have different trigger defaults. 
 | `AIRTABLE_BASE_ID` | placeholder | Yes | Airtable base identifier beginning with `app`. |
 | `DISCOGS_TOKEN` | placeholder | No | Added as `Authorization: Discogs token=...` only when filled. |
 | `GEMINI_API_KEY` | placeholder | No | Enables structured contact/founder extraction; deterministic regex remains available without it. |
-| `GEMINI_MODEL` | `gemini-2.5-flash-lite` | No | Model used by both Gemini extraction paths; empty/placeholders fall back to the default. |
+| `GEMINI_MODEL` | `gemini-3.1-flash-lite` | No | Stable low-cost model used by both Gemini extraction paths; empty/placeholders fall back to the default. |
 | `TAVILY_API_KEY` | placeholder | No | Enables Bandcamp discovery, support evidence, and contact search fallbacks. |
 | `GENRE` | `techno` | Yes | Global search genre. Multiword values are supported. Changing it does not reclassify completed Airtable rows automatically. |
 | `TELEGRAM_BOT_TOKEN` | placeholder | Send node | Bot token used by each `Send Telegram Summary` Code node. |
@@ -104,13 +104,17 @@ The two runtime workflows share one engine but have different trigger defaults. 
 | `MAX_CANDIDATE_RETRIES_PER_RUN` | `5` | No | Candidate queue items processed before artist discovery. |
 | `MAX_CONTACT_RECHECKS_PER_RUN` | `3` | No | Old active `no_email` candidates rechecked against the current contact pipeline version. |
 | `MAX_SUPPORT_RETRIES_PER_RUN` | `3` | No | Nonfatal support-only retries processed without repeating activity/contact checks. |
+| `MAX_VERSIONED_ACTIVITY_RECHECKS_PER_RUN` | `3` | No | Old activity rows restored to the candidate queue per run after a pipeline version change. |
 | `STALE_PROCESSING_MINUTES` | `90` | No | Age after which interrupted artist claims return to `queued`. |
 | `MAX_ATTEMPTS` | `6` | No | Total durable attempts before an item is exhausted. |
 | `DISCOGS_REQUEST_INTERVAL_MS` | `3000` | No | Minimum delay between every Discogs request, with or without a token. |
 | `DISCOGS_RELEASES_PER_CHUNK` | `10` | No | Number of Discogs artist releases inspected per durable page. |
+| `MAX_DISCOGS_ACTIVITY_RELEASE_DETAILS` | `3` | No | Maximum exact-date release details fetched per candidate before using Bandcamp fallback. |
 | `RUN_WORK_BUDGET_MS` | `210000` | No | Stops new provider work at 210 seconds, leaving time to checkpoint before a 300-second runner timeout. |
 | `SEARCH_CACHE_TTL_DAYS` | `30` | No | Lifetime for successful and not-found Tavily responses. |
 | `CONTACT_SEARCH_VERSION` | `2` | Internal | Invalidates old `no_email` contact results when the pipeline changes. |
+| `ACTIVITY_CHECK_VERSION` | `2` | Internal | Requeues rows produced by an older activity/date pipeline. |
+| `SUPPORT_CHECK_VERSION` | `2` | Internal | Rechecks active rows produced by an older support/Gemini pipeline. |
 | `MAX_TELEGRAM_ERROR_DETAILS` | `5` | No | Maximum current-run provider errors included in one Telegram digest. |
 | `MAX_TELEGRAM_ERROR_CHARS` | `300` | No | Maximum provider-response characters shown for each Telegram error. |
 
@@ -132,15 +136,17 @@ If Discogs has no usable labels for an artist, an economical Tavily/Bandcamp fal
 
 ### 3. Label Activity
 
-Discogs is primary. The worker loads the latest label releases and compares the newest date with `ACTIVE_WINDOW_DAYS`.
+Discogs is primary. Year-only release summaries are stored as evidence but never converted into an invented December date. The worker fetches up to three release details from the newest non-future year and accepts only exact `released` dates no later than today. If exact current activity is not confirmed, Bandcamp is checked.
 
-- Recent Discogs release: `activity_status = active_discogs`, no Bandcamp activity call is needed.
+- Recent exact Discogs release: `activity_status = active_discogs`, no Bandcamp activity call is needed.
 - Stale Discogs release: resolve the known or searched Bandcamp label page and inspect its latest release.
 - Recent Bandcamp release: `activity_status = active_bandcamp`.
 - Discogs and Bandcamp both stale: `activity_status = inactive_confirmed`, `rejection_reason = inactive`.
 - Bandcamp missing: `activity_status = inconclusive_bandcamp_not_found`.
 - Bandcamp request or parse failure: `activity_status = inconclusive_bandcamp_error`, saved for retry rather than falsely declaring the label dead.
 - Label absent from Discogs: Bandcamp can still establish activity when a verified Bandcamp candidate exists.
+
+Sparse Discogs sublabels inherit parent-label profile, contact information, official URLs, and a parent search alias. Bandcamp search is genre-aware, restricted to `bandcamp.com`, and accepts only relevant dedicated `<label>.bandcamp.com` subdomains. Generic pages such as `bandcamp.com/labels` are rejected.
 
 Only active labels proceed to support scoring and contact discovery.
 
@@ -150,7 +156,7 @@ Support is informational and never a hard rejection. A useful result remains an 
 
 1. One genre-aware Tavily query searches 1001tracklists and MixesDB evidence.
 2. Results are classified separately by domain.
-3. Founder/curator text is collected from Discogs and known pages.
+3. Founder/curator text is collected from Discogs, parent-label metadata, and known pages.
 4. Regex first checks phrases such as `founded by`, `run by`, `curated by`, `operated by`, and `owned by`.
 5. Gemini is used only when configured and deterministic extraction is insufficient.
 6. When a founder is known, another genre-aware query searches for founder DJ sets on SoundCloud.
@@ -182,8 +188,9 @@ Successful and not-found Tavily responses are cached for 30 days. API errors are
 - `founder_soundcloud:<genre>:<candidate-key>:<founder>`
 - `contact_facebook:<genre>:<candidate-key>`
 - `contact_general:<genre>:<candidate-key>`
+- `bandcamp_label:v2:<genre>:<candidate-key>`
 
-Bandcamp URL/discovery keys remain genre-independent when their query does not use `GENRE`.
+The `v2` Bandcamp key invalidates older cached generic or irrelevant search results without deleting the existing Search Cache rows.
 
 ## Failure, Retry, And Resume Semantics
 
@@ -199,6 +206,8 @@ The six-attempt backoff is:
 6. exhausted after the final attempt
 
 HTTP 408, 429, 5xx, missing-status network failures, and provider interruptions are treated as transient. Detailed HTTP status/body information is written to error fields. A Discogs 429 stops further Discogs work for the current run. The three-second pacing still applies when `DISCOGS_TOKEN` is configured.
+
+Activity and support pipeline versions provide one-time recovery after logic/model changes. Up to three old `done` or exhausted `failed` candidates are returned to `queued` per run. Derived activity/contact/support fields are cleared, identity/source evidence remains, and the new version is persisted after processing. Existing Airtable records do not need to be deleted.
 
 Reaching `RUN_WORK_BUDGET_MS` is a planned checkpoint, not a failure: the original claim/attempt is restored and work continues next day. Stale artist `processing` rows older than `STALE_PROCESSING_MINUTES` are returned to `queued`.
 
@@ -255,9 +264,11 @@ Discovered labels, including useful, rejected, inconclusive, and retryable candi
 | `source_artist` | Artist whose discography introduced the label. |
 | `source_release` | Discogs/Bandcamp release evidence. |
 | `seed_label_key` | Original seed domain for completion tracking. |
-| `latest_release_date` | Newest release date found on Discogs. |
+| `latest_release_date` | Newest exact, non-future release date confirmed from Discogs details. Never inferred from a year. |
+| `latest_release_year` | Newest non-future Discogs summary year retained when exact day/month is unavailable. |
 | `activity_status` | Detailed activity decision: active, inactive, or inconclusive. |
 | `activity_source` | Provider combination used for the decision, for example `discogs` or `discogs+bandcamp`. |
+| `activity_check_version` | Activity/date pipeline version that last processed the row. Older rows are automatically requeued. |
 | `bandcamp_url` | Known or resolved Bandcamp label URL. |
 | `bandcamp_latest_release_date` | Newest release date parsed from Bandcamp. |
 | `bandcamp_check_status` | `not_needed`, `done`, `not_found`, or `api_error`. |
@@ -285,6 +296,7 @@ Discovered labels, including useful, rejected, inconclusive, and retryable candi
 | `support_retry_after` | Earliest independent support retry time. |
 | `support_attempt_count` | Number of support-only attempts. |
 | `support_last_error` | Detailed latest support provider error. |
+| `support_check_version` | Support/Gemini pipeline version that last processed the row. |
 | `discogs_profile` | Stored Discogs profile text for rechecks without another activity request. |
 | `discogs_contact_info` | Stored Discogs contact information. |
 | `known_urls` | Newline-separated official/social URLs from provider metadata. |
@@ -369,7 +381,7 @@ Append-only operational and resume audit log.
 
 ## Migration And Reimport
 
-`setup-airtable.json` is additive: it creates missing tables and fields but does not delete, rename, or rewrite existing data. Run it after every schema-bearing update.
+`setup-airtable.json` is additive: it creates missing tables and fields but does not delete, rename, or rewrite existing data. Run it after every schema-bearing update. This release adds `latest_release_year`, `activity_check_version`, and `support_check_version`; run setup before importing either runtime workflow.
 
 Always reimport complete runtime workflow JSON files. Copying only a new config line into an old Code node does not install queue, retry, diagnostics, timeout, naming, or fallback changes. After import, reconnect the Telegram credential and restore local placeholder values.
 
@@ -397,9 +409,17 @@ Rerun `setup-airtable.json`, verify the base ID, PAT scopes, and base access, th
 
 ### Gemini HTTP 404
 
-Reimport the current runtime workflows and verify `GEMINI_MODEL`. Missing/placeholders fall back to `gemini-2.5-flash-lite`; older workers could accidentally request `models/undefined`. The detailed Google response is stored in Airtable error fields.
+Reimport the current runtime workflows and verify `GEMINI_MODEL`. Missing/placeholders fall back to `gemini-3.1-flash-lite`. Google no longer offers `gemini-2.5-flash-lite` to some newer API users. The key is sent through `x-goog-api-key`, not a query string, and the detailed Google response is stored in Airtable error fields.
 
 Founder extraction is nonfatal: a Gemini failure can exhaust the support retry counter, but activity and contact discovery continue. If an old Axios dump exposed a Gemini key through a `?key=` URL, revoke that key immediately, create a replacement, and update both runtime workflows.
+
+### Generic Bandcamp result or misleading Discogs 404
+
+Current workflows reject root `bandcamp.com` pages and require a relevant dedicated subdomain. Bandcamp request failures are stored as `provider=bandcamp`, `stage=bandcamp_activity`; they no longer inherit an older Discogs provider label. Old cached lookups are bypassed by the `bandcamp_label:v2` key.
+
+### Future `YYYY-12-31` activity dates
+
+These values were inferred by an older workflow from year-only Discogs summaries. After setup and runtime reimport, versioned recovery clears and re-evaluates up to three old candidates per scheduled run. Do not manually delete the rows.
 
 ### Task execution timed out after 300 seconds
 

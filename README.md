@@ -76,7 +76,7 @@ The default schedule is once per day at 10:00 in the workflow/n8n timezone. Chan
 - `/run` executes the same queue engine manually. It is useful for testing, but scheduled execution is the intended normal operation.
 - Invalid input returns a short usage message.
 
-The daily digest includes the configured genre, artist/candidate counters, useful labels, rejection counts, retry counters, provider-stop indicators, and compact useful-label blocks. A completed seed asks for the next Bandcamp URL.
+The daily digest includes the configured genre, artist/candidate counters, useful labels, rejection counts, retry counters, provider-stop indicators, and compact useful-label blocks. It also shows up to five highest-priority provider failures observed in that execution. A completed seed asks for the next Bandcamp URL.
 
 ## Runtime Configuration
 
@@ -111,6 +111,8 @@ The two runtime workflows share one engine but have different trigger defaults. 
 | `RUN_WORK_BUDGET_MS` | `210000` | No | Stops new provider work at 210 seconds, leaving time to checkpoint before a 300-second runner timeout. |
 | `SEARCH_CACHE_TTL_DAYS` | `30` | No | Lifetime for successful and not-found Tavily responses. |
 | `CONTACT_SEARCH_VERSION` | `2` | Internal | Invalidates old `no_email` contact results when the pipeline changes. |
+| `MAX_TELEGRAM_ERROR_DETAILS` | `5` | No | Maximum current-run provider errors included in one Telegram digest. |
+| `MAX_TELEGRAM_ERROR_CHARS` | `300` | No | Maximum provider-response characters shown for each Telegram error. |
 
 ## Discovery And Processing Flow
 
@@ -375,6 +377,20 @@ The generic filenames replace the old `telegram-techno-label-control.json` and `
 
 ## Troubleshooting
 
+### Reading `Errors this run`
+
+The digest reports only failures actually encountered in the current execution; it does not scan historical failed rows. Exhausted candidate/contact errors are shown before deferred support errors, duplicate entity/provider/stage failures collapse into one entry, and at most five entries are rendered:
+
+```text
+Errors this run:
+1. Candidate: Example Label
+   provider: discogs | stage: candidate_processing | HTTP: 500
+   attempt: 6/6 | result: exhausted | retry: none
+   error: HTTP 500 / response.data: {"message":"provider unavailable"}
+```
+
+`deferred` means the Airtable row remains eligible after `retry_after` or on a later scheduled run. `exhausted` means it reached `MAX_ATTEMPTS`. Detailed row errors remain in `last_error` or `support_last_error`; credentials are redacted before diagnostic text is persisted or sent.
+
 ### Airtable HTTP 422
 
 Rerun `setup-airtable.json`, verify the base ID, PAT scopes, and base access, then inspect the full response body included in the thrown error. Airtable typed fields reject empty/invalid URLs, emails, and dates; runtime writes sanitize those values.
@@ -382,6 +398,8 @@ Rerun `setup-airtable.json`, verify the base ID, PAT scopes, and base access, th
 ### Gemini HTTP 404
 
 Reimport the current runtime workflows and verify `GEMINI_MODEL`. Missing/placeholders fall back to `gemini-2.5-flash-lite`; older workers could accidentally request `models/undefined`. The detailed Google response is stored in Airtable error fields.
+
+Founder extraction is nonfatal: a Gemini failure can exhaust the support retry counter, but activity and contact discovery continue. If an old Axios dump exposed a Gemini key through a `?key=` URL, revoke that key immediately, create a replacement, and update both runtime workflows.
 
 ### Task execution timed out after 300 seconds
 

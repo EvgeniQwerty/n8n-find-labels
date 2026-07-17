@@ -436,19 +436,3 @@ Successful/not-found responses use the 30-day cache. API errors are not cached a
 ### n8n still behaves like an older version
 
 Check the names `Telegram Label Control`, `Daily Label Worker`, and `Label Daily Worker`. If old genre-specific names remain, deactivate the old workflows and reimport all current JSON files.
-
-## Security And Publication
-
-Generated files intentionally contain `PASTE_*` values and a placeholder Telegram credential ID. Never export or commit filled tokens, Airtable data, private n8n credentials, `.env` files, or execution payloads. Review all Code-node config blocks before publishing a modified export.
-
-## Local Development Validation
-
-The generator is the local source of truth for maintainers:
-
-```bash
-npm run generate
-npm test
-git diff --check
-```
-
-Public users need only the three workflow JSON files and this README.

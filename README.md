@@ -15,10 +15,12 @@ The installation is genre-neutral. Set `GENRE` to `techno`, `house`, `ambient`, 
 ## Architecture
 
 ```text
-Telegram /scan
-      |
-      v
-Bandcamp seed catalog -----> Airtable: Seed Labels + Artists
+Telegram /scan -----> watched Seed Label
+                          |
+Daily Bandcamp refresh ---+-----> incremental release cursor
+                                     |
+                                     v
+                             Airtable Artists queue
                                       |
 Daily Schedule / Telegram /run        |
       |                               v
@@ -66,17 +68,17 @@ Airtable is the source of truth. n8n execution memory is never the only cursor. 
 9. Fill the same provider, Airtable, and `GENRE` values in `Label Daily Worker`.
 10. Fill `TELEGRAM_CHAT_ID` in `Label Daily Worker` and `TELEGRAM_BOT_TOKEN` in its send node.
 11. Activate Telegram control and the daily worker.
-12. Send `/scan https://your-label.bandcamp.com` to the bot.
+12. Send `/scan https://your-label.bandcamp.com` to select the one seed watched by the daily refresher.
 
 The default schedule is once per day at 10:00 in the workflow/n8n timezone. Change the Schedule Trigger UI if another time is preferred.
 
 ## Telegram Commands
 
-- `/scan <bandcamp-label-url>` creates or reuses the seed, parses eligible artists, and replies with discovered and newly queued counts.
+- `/scan <bandcamp-label-url>` creates or reuses the seed, makes it the only daily-watched seed, and returns immediately. Catalog releases are opened incrementally by the worker so exact years can be validated without a Telegram-trigger timeout.
 - `/run` executes the same queue engine manually. It is useful for testing, but scheduled execution is the intended normal operation.
 - Invalid input returns a short usage message.
 
-The daily digest includes the configured genre, artist/candidate counters, useful labels, rejection counts, retry counters, provider-stop indicators, and compact useful-label blocks. It also shows up to five highest-priority provider failures observed in that execution. A completed seed asks for the next Bandcamp URL.
+The daily digest includes the workflow build, effective Gemini model, queue snapshots, phase/catalog progress, configured genre, useful labels, retry counters, and provider-stop indicators. It also shows up to five highest-priority provider failures observed in that execution. A completed seed asks for the next Bandcamp URL once; its daily head refresh remains enabled until another `/scan` selects a replacement.
 
 ## Runtime Configuration
 
@@ -96,15 +98,18 @@ The two runtime workflows share one engine but have different trigger defaults. 
 | `PROCESS_QUEUE` | workflow-specific | Internal | `false` for Telegram control and `true` for the daily worker. |
 | `TRIGGER_TYPE` | workflow-specific | Internal | Audit value stored in `Runs`. |
 | `SEND_EMPTY_HEARTBEAT` | workflow-specific | Internal | Daily worker sends a no-work heartbeat; Telegram control stays silent unless invoked. |
+| `WORKFLOW_BUILD` | `2026-07-19.1` | Internal | Visible build marker stored in Runs and Telegram so an old active n8n import can be identified. |
 | `MIN_RELEASE_YEAR` | `2020` | No | Oldest Bandcamp/Discogs release year used for artist and label discovery. |
 | `ACTIVE_WINDOW_DAYS` | `183` | No | Maximum age of the latest release for an active label. |
 | `MAX_ARTISTS_PER_RUN` | `5` | No | Maximum artist chunks processed in one execution. |
 | `MAX_LABELS_PER_RUN` | `25` | No | Overall candidate-label processing ceiling used by the engine. |
 | `MAX_NEW_LABELS_PER_RUN` | `20` | No | Maximum newly queued candidate labels from artist discovery in one run. |
-| `MAX_CANDIDATE_RETRIES_PER_RUN` | `5` | No | Candidate queue items processed before artist discovery. |
+| `MAX_CANDIDATE_RETRIES_PER_RUN` | `5` | No | Candidate queue items processed after the guaranteed first artist chunk. |
 | `MAX_CONTACT_RECHECKS_PER_RUN` | `3` | No | Old active `no_email` candidates rechecked against the current contact pipeline version. |
 | `MAX_SUPPORT_RETRIES_PER_RUN` | `3` | No | Nonfatal support-only retries processed without repeating activity/contact checks. |
 | `MAX_VERSIONED_ACTIVITY_RECHECKS_PER_RUN` | `3` | No | Old activity rows restored to the candidate queue per run after a pipeline version change. |
+| `MAX_SEED_RELEASE_DETAILS_PER_RUN` | `5` | No | Exact Bandcamp release pages inspected per watched seed refresh. |
+| `MIN_GUARANTEED_ARTIST_CHUNKS` | `1` | Internal | Artist chunks reserved before candidate/contact/support maintenance. |
 | `STALE_PROCESSING_MINUTES` | `90` | No | Age after which interrupted artist claims return to `queued`. |
 | `MAX_ATTEMPTS` | `6` | No | Total durable attempts before an item is exhausted. |
 | `DISCOGS_REQUEST_INTERVAL_MS` | `3000` | No | Minimum delay between every Discogs request, with or without a token. |
@@ -115,6 +120,7 @@ The two runtime workflows share one engine but have different trigger defaults. 
 | `CONTACT_SEARCH_VERSION` | `2` | Internal | Invalidates old `no_email` contact results when the pipeline changes. |
 | `ACTIVITY_CHECK_VERSION` | `2` | Internal | Requeues rows produced by an older activity/date pipeline. |
 | `SUPPORT_CHECK_VERSION` | `2` | Internal | Rechecks active rows produced by an older support/Gemini pipeline. |
+| `SEED_CATALOG_VERSION` | `2` | Internal | Resets old unsafe Bandcamp catalog cursors without deleting queue data. |
 | `MAX_TELEGRAM_ERROR_DETAILS` | `5` | No | Maximum current-run provider errors included in one Telegram digest. |
 | `MAX_TELEGRAM_ERROR_CHARS` | `300` | No | Maximum provider-response characters shown for each Telegram error. |
 
@@ -122,7 +128,11 @@ The two runtime workflows share one engine but have different trigger defaults. 
 
 ### 1. Seed And Artist Discovery
 
-`/scan` validates a Bandcamp URL, normalizes its domain, and upserts the seed. The Bandcamp catalog is parsed for releases from `MIN_RELEASE_YEAR` onward. Artist names are cleaned and deduplicated before Airtable writes.
+`/scan` validates a Bandcamp URL, normalizes its domain, upserts the seed, and disables refresh on previously watched seeds. It does not parse the full catalog.
+
+The scheduled worker reads Bandcamp `data-client-items` in catalog order and keeps independent head and backfill URL anchors. It opens at most five release pages per run, parses an exact release date, and queues only artists whose release year is at least `MIN_RELEASE_YEAR`. The backfill traverses the complete catalog rather than assuming owners never reorder releases. The head anchor detects releases added after a completed backfill.
+
+Bandcamp grid item IDs, image IDs, and unrelated four-digit fragments are never interpreted as years. Existing artist rows with incorrect old years receive corrected release metadata when their catalog item is revisited, without resetting an already completed Discogs discovery row.
 
 Compilation aliases `Various Artists`, `Various`, `V/A`, `VA`, and `V.A.` are skipped. If one artist has several releases on the seed label, only one `Artists` row is queued. External IDs win when available; otherwise normalized names and source domains form stable keys.
 
@@ -209,7 +219,9 @@ HTTP 408, 429, 5xx, missing-status network failures, and provider interruptions 
 
 Activity and support pipeline versions provide one-time recovery after logic/model changes. Up to three old `done` or exhausted `failed` candidates are returned to `queued` per run. Derived activity/contact/support fields are cleared, identity/source evidence remains, and the new version is persisted after processing. Existing Airtable records do not need to be deleted.
 
-Reaching `RUN_WORK_BUDGET_MS` is a planned checkpoint, not a failure: the original claim/attempt is restored and work continues next day. Stale artist `processing` rows older than `STALE_PROCESSING_MINUTES` are returned to `queued`.
+Each run restores stale artist claims globally before selecting a seed. A `processing` artist with an expired or missing `processing_started_at` returns to `queued`, eliminating the state where the only unfinished artist is invisible to seed selection.
+
+Work then runs in a fairness order: stale recovery, watched-seed refresh, one guaranteed artist chunk, candidate/contact/support maintenance, and remaining artist capacity. Reaching `RUN_WORK_BUDGET_MS` is a planned checkpoint, not a failure: the original claim/attempt is restored and work continues next day.
 
 ## Airtable Data Model
 
@@ -225,6 +237,13 @@ One row per Bandcamp seed label.
 | `status` | Seed lifecycle: `queued`, `processing`, `done`, or `failed`. |
 | `discovered_artist_count` | Number of eligible unique artists found on the seed. |
 | `completed_artist_count` | Artists whose discovery queue reached `done`. |
+| `refresh_enabled` | Marks the single seed whose Bandcamp catalog is checked each day. A new `/scan` disables this flag on previous seeds. |
+| `catalog_head_release_url` | Durable head anchor used to find releases added since the previous refresh. |
+| `catalog_backfill_after_url` | Last catalog release durably inspected by the historical backfill. |
+| `catalog_backfill_complete` | Checked after the complete current catalog has been traversed. |
+| `catalog_check_version` | Version of the Bandcamp catalog parser/cursor contract. |
+| `last_catalog_refresh_at` | UTC timestamp of the latest catalog checkpoint. |
+| `catalog_last_error` | Latest Bandcamp catalog/release error without losing cursor position. |
 | `created_at` | Seed creation timestamp in UTC. |
 | `updated_at` | Last seed mutation timestamp in UTC. |
 | `retry_after` | Earliest time an eligible failed seed may resume. |
@@ -354,7 +373,7 @@ One operational audit row per Telegram or scheduled execution.
 | `trigger_type` | `telegram_control` or `daily_worker`. |
 | `started_at` | UTC run start. |
 | `finished_at` | UTC completion/failure time. |
-| `counters_json` | Serialized artist, label, retry, useful-result, and stop counters. |
+| `counters_json` | Structured run diagnostics: build/model, counters, queue before/after, phase timings, watched seed, catalog anchors/progress, and stop reason. |
 | `fatal_errors` | Error that aborted the complete run. |
 | `nonfatal_errors` | Joined support/page/provider warnings that allowed processing to continue. |
 | `status` | Run state: `processing`, `done`, or `failed`. |
@@ -381,7 +400,7 @@ Append-only operational and resume audit log.
 
 ## Migration And Reimport
 
-`setup-airtable.json` is additive: it creates missing tables and fields but does not delete, rename, or rewrite existing data. Run it after every schema-bearing update. This release adds `latest_release_year`, `activity_check_version`, and `support_check_version`; run setup before importing either runtime workflow.
+`setup-airtable.json` is additive: it creates missing tables and fields but does not delete, rename, or rewrite existing data. Run it after every schema-bearing update. This release adds the watched-seed and catalog cursor fields documented above; run setup before importing either runtime workflow.
 
 Always reimport complete runtime workflow JSON files. Copying only a new config line into an old Code node does not install queue, retry, diagnostics, timeout, naming, or fallback changes. After import, reconnect the Telegram credential and restore local placeholder values.
 
@@ -435,4 +454,24 @@ Successful/not-found responses use the 30-day cache. API errors are not cached a
 
 ### n8n still behaves like an older version
 
-Check the names `Telegram Label Control`, `Daily Label Worker`, and `Label Daily Worker`. If old genre-specific names remain, deactivate the old workflows and reimport all current JSON files.
+The digest must show `Build: 2026-07-19.1 | Gemini: gemini-3.1-flash-lite`. If a current Run still contains `gemini-2.5-flash-lite?key=`, a different old Schedule workflow is active even when the JSON file on disk is current. Deactivate every duplicate `Daily Label Worker`, reimport the current workflow, reconnect credentials, and activate exactly one Schedule Trigger.
+
+### Artist remains processing for several days
+
+Current workers report the stale count in `Queue before` and the restored count in `Phases`. Claims older than 90 minutes, or claims missing `processing_started_at`, return to `queued` before seed selection. If the digest lacks build and queue lines, the active scheduled workflow is outdated.
+
+## Security And Publication
+
+Generated files intentionally contain `PASTE_*` values and a placeholder Telegram credential ID. Never export or commit filled tokens, Airtable data, private n8n credentials, `.env` files, or execution payloads. Review all Code-node config blocks before publishing a modified export.
+
+## Local Development Validation
+
+The generator is the local source of truth for maintainers:
+
+```bash
+npm run generate
+npm test
+git diff --check
+```
+
+Public users need only the three workflow JSON files and this README.

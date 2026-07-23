@@ -8,9 +8,9 @@ The installation is genre-neutral. Set `GENRE` to `techno`, `house`, `ambient`, 
 
 | File | Purpose |
 | --- | --- |
-| `setup-airtable.json` | Creates missing Airtable tables and fields without deleting existing rows. |
+| `setup-data-tables.json` | Creates missing n8n Data Tables and validates existing columns without deleting rows. |
 | `telegram-label-control.json` | Receives `/scan` and `/run`, queues seed labels, and sends immediate Telegram confirmations. |
-| `daily-label-worker.json` | Runs once per day, resumes Airtable queues, performs provider checks, and sends a digest. |
+| `daily-label-worker.json` | Runs once per day, resumes local Data Table queues, performs provider checks, and sends a digest. |
 
 ## Architecture
 
@@ -20,7 +20,7 @@ Telegram /scan -----> watched Seed Label
 Daily Bandcamp refresh ---+-----> incremental release cursor
                                      |
                                      v
-                             Airtable Artists queue
+                           Data Tables Artists queue
                                       |
 Daily Schedule / Telegram /run        |
       |                               v
@@ -36,20 +36,16 @@ Daily Schedule / Telegram /run        |
                          /                    \
               support scoring          contact cascade
                          \                    /
-                          Airtable + Telegram
+                       n8n Data Tables + Telegram
 ```
 
-Airtable is the source of truth. n8n execution memory is never the only cursor. Every artist and candidate is claimed by changing its Airtable `status`, and checkpoints are written before the worker moves to the next unit.
+n8n Data Tables are the source of truth. Execution memory is never the only cursor. Every artist and candidate is claimed by changing its persisted `status`, and checkpoints are written before the worker moves to the next unit.
 
 ## Prerequisites
 
-- A self-hosted or cloud n8n instance with Code, Telegram Trigger, Schedule Trigger, and Manual Trigger nodes.
-- An empty or existing Airtable base.
-- An Airtable Personal Access Token with access to the selected base and these scopes:
-  - `schema.bases:read`
-  - `schema.bases:write`
-  - `data.records:read`
-  - `data.records:write`
+- A self-hosted n8n `2.27.5` or newer with Data Tables, Code, Telegram Trigger, Schedule Trigger, and Manual Trigger nodes.
+- An HTTPS origin for the n8n instance, reachable by n8n itself.
+- An n8n Public API key created under **Settings > n8n API**. The key is passed as `X-N8N-API-KEY`.
 - A Telegram bot token and an n8n Telegram credential.
 - Optional Discogs token. Public Discogs endpoints work without it, but authenticated limits may be steadier.
 - Optional Gemini API key for structured founder/contact extraction.
@@ -57,18 +53,18 @@ Airtable is the source of truth. n8n execution memory is never the only cursor. 
 
 ## Installation
 
-1. Import `setup-airtable.json`.
-2. Open `Create or Validate Airtable Schema` and replace `AIRTABLE_TOKEN` and `AIRTABLE_BASE_ID`.
-3. Run the setup workflow manually. It creates missing tables/fields and leaves existing rows untouched.
-4. Import `telegram-label-control.json`.
-5. Reconnect `Telegram /scan Trigger` to your Telegram credential. Exported credential identifiers are placeholders.
-6. Fill the config in `Seed Label Control Engine`.
-7. Fill `TELEGRAM_BOT_TOKEN` in its `Send Telegram Summary` node.
+1. Create an n8n Public API key.
+2. Import `setup-data-tables.json`.
+3. Open `Create or Validate Data Tables` and set `N8N_BASE_URL` and `N8N_API_KEY`.
+4. Run setup manually. It creates missing tables and validates existing column names/types.
+5. Import `telegram-label-control.json`.
+6. Reconnect `Telegram /scan Trigger` to your Telegram credential.
+7. Set the runtime config in `Seed Label Control Engine` and bot token in its send node.
 8. Import `daily-label-worker.json`.
-9. Fill the same provider, Airtable, and `GENRE` values in `Label Daily Worker`.
-10. Fill `TELEGRAM_CHAT_ID` in `Label Daily Worker` and `TELEGRAM_BOT_TOKEN` in its send node.
-11. Activate Telegram control and the daily worker.
-12. Send `/scan https://your-label.bandcamp.com` to select the one seed watched by the daily refresher.
+9. Set identical storage/provider/genre values in `Label Daily Worker`.
+10. Set `TELEGRAM_CHAT_ID` in the worker and the bot token in its send node.
+11. Activate Telegram control and exactly one scheduled worker.
+12. Send `/scan https://your-label.bandcamp.com`, then `/run` once to verify the queue.
 
 The default schedule is once per day at 10:00 in the workflow/n8n timezone. Change the Schedule Trigger UI if another time is preferred.
 
@@ -86,19 +82,19 @@ The two runtime workflows share one engine but have different trigger defaults. 
 
 | Constant | Default | Required | Meaning |
 | --- | --- | --- | --- |
-| `AIRTABLE_TOKEN` | placeholder | Yes | PAT used for durable records. The setup workflow uses its own schema-capable token value. |
-| `AIRTABLE_BASE_ID` | placeholder | Yes | Airtable base identifier beginning with `app`. |
+| `N8N_BASE_URL` | HTTPS placeholder | Yes | Origin of the same n8n installation, without an API path. |
+| `N8N_API_KEY` | placeholder | Yes | Public API key used with `X-N8N-API-KEY` for Data Tables. |
 | `DISCOGS_TOKEN` | placeholder | No | Added as `Authorization: Discogs token=...` only when filled. |
 | `GEMINI_API_KEY` | placeholder | No | Enables structured contact/founder extraction; deterministic regex remains available without it. |
 | `GEMINI_MODEL` | `gemini-3.1-flash-lite` | No | Stable low-cost model used by both Gemini extraction paths; empty/placeholders fall back to the default. |
 | `TAVILY_API_KEY` | placeholder | No | Enables Bandcamp discovery, support evidence, and contact search fallbacks. |
-| `GENRE` | `techno` | Yes | Global search genre. Multiword values are supported. Changing it does not reclassify completed Airtable rows automatically. |
+| `GENRE` | `techno` | Yes | Global search genre. Multiword values are supported. Changing it does not reclassify completed rows automatically. |
 | `TELEGRAM_BOT_TOKEN` | placeholder | Send node | Bot token used by each `Send Telegram Summary` Code node. |
 | `TELEGRAM_CHAT_ID` | placeholder | Daily worker | Destination for scheduled messages; Telegram-triggered runs can use the incoming chat ID. |
 | `PROCESS_QUEUE` | workflow-specific | Internal | `false` for Telegram control and `true` for the daily worker. |
 | `TRIGGER_TYPE` | workflow-specific | Internal | Audit value stored in `Runs`. |
 | `SEND_EMPTY_HEARTBEAT` | workflow-specific | Internal | Daily worker sends a no-work heartbeat; Telegram control stays silent unless invoked. |
-| `WORKFLOW_BUILD` | `2026-07-19.1` | Internal | Visible build marker stored in Runs and Telegram so an old active n8n import can be identified. |
+| `WORKFLOW_BUILD` | `2026-07-23.1` | Internal | Visible build marker stored in Runs and Telegram so an old active import can be identified. |
 | `MIN_RELEASE_YEAR` | `2020` | No | Oldest Bandcamp/Discogs release year used for artist and label discovery. |
 | `ACTIVE_WINDOW_DAYS` | `183` | No | Maximum age of the latest release for an active label. |
 | `MAX_ARTISTS_PER_RUN` | `5` | No | Maximum artist chunks processed in one execution. |
@@ -204,7 +200,7 @@ The `v2` Bandcamp key invalidates older cached generic or irrelevant search resu
 
 ## Failure, Retry, And Resume Semantics
 
-Queue states are `queued`, `processing`, `done`, and `failed`. Work is claimed in Airtable before provider calls. A later run selects `queued` items first and eligible `failed` items afterward.
+Queue states are `queued`, `processing`, `done`, and `failed`. Work is claimed in Data Tables before provider calls. A later run selects `queued` items first and eligible `failed` items afterward.
 
 The six-attempt backoff is:
 
@@ -217,13 +213,15 @@ The six-attempt backoff is:
 
 HTTP 408, 429, 5xx, missing-status network failures, and provider interruptions are treated as transient. Detailed HTTP status/body information is written to error fields. A Discogs 429 stops further Discogs work for the current run. The three-second pacing still applies when `DISCOGS_TOKEN` is configured.
 
-Activity and support pipeline versions provide one-time recovery after logic/model changes. Up to three old `done` or exhausted `failed` candidates are returned to `queued` per run. Derived activity/contact/support fields are cleared, identity/source evidence remains, and the new version is persisted after processing. Existing Airtable records do not need to be deleted.
+Activity and support pipeline versions provide one-time recovery after logic/model changes. Up to three old `done` or exhausted `failed` candidates are returned to `queued` per run. Derived activity/contact/support fields are cleared, identity/source evidence remains, and the new version is persisted after processing.
 
-Each run restores stale artist claims globally before selecting a seed. A `processing` artist with an expired or missing `processing_started_at` returns to `queued`, eliminating the state where the only unfinished artist is invisible to seed selection.
+Each run restores stale artist claims globally before selecting a seed. A `processing` artist with an expired or missing `processing_started_at` returns to `queued`. Candidate claims with an old or missing `updated_at` are also restored. Claiming work does not increment `attempt_count`; only an actual provider failure spends one of the six attempts.
 
 Work then runs in a fairness order: stale recovery, watched-seed refresh, one guaranteed artist chunk, candidate/contact/support maintenance, and remaining artist capacity. Reaching `RUN_WORK_BUDGET_MS` is a planned checkpoint, not a failure: the original claim/attempt is restored and work continues next day.
 
-## Airtable Data Model
+## n8n Data Tables Data Model
+
+Setup preserves all seven logical table names and field names. Text, URL, email, select, and multiline fields are stored as Data Table `string`; counters and years as `number`; flags as `boolean`; and dates/timestamps as `date`. Runtime validation still rejects malformed URL, email, and date values before writes, while explicit `null` clears a field.
 
 ### Seed Labels
 
@@ -400,7 +398,9 @@ Append-only operational and resume audit log.
 
 ## Migration And Reimport
 
-`setup-airtable.json` is additive: it creates missing tables and fields but does not delete, rename, or rewrite existing data. Run it after every schema-bearing update. This release adds the watched-seed and catalog cursor fields documented above; run setup before importing either runtime workflow.
+`setup-data-tables.json` creates missing tables but never deletes or recreates an existing table. The Public API cannot safely add or change arbitrary columns in place, so missing columns and type mismatches produce an actionable setup error. Correct those columns manually in the Data Tables UI and rerun setup.
+
+Existing Airtable data is not migrated automatically. Transfer only field values into the matching Data Tables; do not copy Airtable record IDs. Stable keys such as `normalized_domain`, `dedupe_key`, `candidate_label_key`, `run_id`, and `cache_key` preserve deduplication. It is also valid to start with empty tables and submit the seed again.
 
 Always reimport complete runtime workflow JSON files. Copying only a new config line into an old Code node does not install queue, retry, diagnostics, timeout, naming, or fallback changes. After import, reconnect the Telegram credential and restore local placeholder values.
 
@@ -420,15 +420,15 @@ Errors this run:
    error: HTTP 500 / response.data: {"message":"provider unavailable"}
 ```
 
-`deferred` means the Airtable row remains eligible after `retry_after` or on a later scheduled run. `exhausted` means it reached `MAX_ATTEMPTS`. Detailed row errors remain in `last_error` or `support_last_error`; credentials are redacted before diagnostic text is persisted or sent.
+`deferred` means the Data Table row remains eligible after `retry_after` or on a later scheduled run. `exhausted` means it reached `MAX_ATTEMPTS`. Detailed row errors remain in `last_error` or `support_last_error`; credentials are redacted before diagnostic text is persisted or sent.
 
-### Airtable HTTP 422
+### Data Tables API errors
 
-Rerun `setup-airtable.json`, verify the base ID, PAT scopes, and base access, then inspect the full response body included in the thrown error. Airtable typed fields reject empty/invalid URLs, emails, and dates; runtime writes sanitize those values.
+`401/403` means the Public API key is invalid or lacks access. `404` means a required table is missing or renamed. `400` normally indicates a column/type mismatch. Run `setup-data-tables.json` and use its exact missing/type-mismatch report. `429`, `5xx`, network, and timeout failures abort the run without consuming artist, candidate, seed, contact, or support attempts.
 
 ### Gemini HTTP 404
 
-Reimport the current runtime workflows and verify `GEMINI_MODEL`. Missing/placeholders fall back to `gemini-3.1-flash-lite`. Google no longer offers `gemini-2.5-flash-lite` to some newer API users. The key is sent through `x-goog-api-key`, not a query string, and the detailed Google response is stored in Airtable error fields.
+Reimport the current runtime workflows and verify `GEMINI_MODEL`. Missing/placeholders fall back to `gemini-3.1-flash-lite`. The key is sent through `x-goog-api-key`, not a query string, and the detailed Google response is stored in Data Table error fields.
 
 Founder extraction is nonfatal: a Gemini failure can exhaust the support retry counter, but activity and contact discovery continue. If an old Axios dump exposed a Gemini key through a `?key=` URL, revoke that key immediately, create a replacement, and update both runtime workflows.
 
@@ -454,7 +454,7 @@ Successful/not-found responses use the 30-day cache. API errors are not cached a
 
 ### n8n still behaves like an older version
 
-The digest must show `Build: 2026-07-19.1 | Gemini: gemini-3.1-flash-lite`. If a current Run still contains `gemini-2.5-flash-lite?key=`, a different old Schedule workflow is active even when the JSON file on disk is current. Deactivate every duplicate `Daily Label Worker`, reimport the current workflow, reconnect credentials, and activate exactly one Schedule Trigger.
+The digest must show `Build: 2026-07-23.1 | Gemini: gemini-3.1-flash-lite` and `Storage: n8n_data_tables`. If it does not, a different old Schedule workflow is active. Deactivate every duplicate `Daily Label Worker`, reimport the current workflow, reconnect configuration, and activate exactly one Schedule Trigger.
 
 ### Artist remains processing for several days
 
@@ -462,7 +462,15 @@ Current workers report the stale count in `Queue before` and the restored count 
 
 ## Security And Publication
 
-Generated files intentionally contain `PASTE_*` values and a placeholder Telegram credential ID. Never export or commit filled tokens, Airtable data, private n8n credentials, `.env` files, or execution payloads. Review all Code-node config blocks before publishing a modified export.
+Generated files intentionally contain `PASTE_*` values and a placeholder Telegram credential ID. Never export or commit filled tokens, table exports containing private data, n8n credentials, `.env` files, or execution payloads. The API key, `X-N8N-API-KEY` header, provider credentials, and Telegram bot-token URLs are redacted from diagnostics.
+
+## Limits, Retention, And Backups
+
+Data Tables live inside the n8n database, so their capacity and durability follow the n8n installation. The default total Data Tables allowance is commonly 50 MB; self-hosted installations can tune `N8N_DATA_TABLES_MAX_SIZE_BYTES`. Watch database growth before increasing per-run limits.
+
+After successful queue work, the worker deletes only technical history: `Events` older than 180 days, `Runs` older than 365 days, and `Search Cache` rows whose `expires_at` is more than 30 days old. Cleanup failure is nonfatal. Seeds, artists, candidate labels, and contacts are never automatically deleted.
+
+Back up the n8n database or persistent Docker volume on the server. A workflow export contains logic, not the local Data Table rows.
 
 ## Local Development Validation
 
